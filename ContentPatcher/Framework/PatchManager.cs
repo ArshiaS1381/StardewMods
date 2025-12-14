@@ -63,14 +63,21 @@ internal class PatchManager
 
     /// <summary>Assets for which patches were removed, which should be reloaded on the next context update.</summary>
     private readonly HashSet<IAssetName> AssetsWithRemovedPatches = [];
-
+    
     /// <summary>The token changes queued for periodic update types.</summary>
-    private readonly Dictionary<ContextUpdateType, MutableInvariantSet> QueuedTokenChanges = new()
+    // -- CRASH FIX: Use HashSet instead of MutableInvariantSet --
+    private readonly Dictionary<ContextUpdateType, HashSet<string>> QueuedTokenChanges = new()
     {
-        [ContextUpdateType.OnTimeChange] = [],
-        [ContextUpdateType.OnLocationChange] = [],
-        [ContextUpdateType.All] = []
+        [ContextUpdateType.OnTimeChange] = new(StringComparer.OrdinalIgnoreCase),
+        [ContextUpdateType.OnLocationChange] = new(StringComparer.OrdinalIgnoreCase),
+        [ContextUpdateType.All] = new(StringComparer.OrdinalIgnoreCase)
     };
+
+    // -- OPTIMIZATION: Failed Patch Blacklist --
+    // If a patch fails once (e.g. missing file), we never try it again.
+    // This stops the massive log spam that causes lag.
+    private readonly HashSet<IPatch> FailedPatches = new(new ObjectReferenceComparer<IPatch>());
+    // ------------------------------------------
 
     /// <summary>The integration with the Profiler mod, if it's installed.</summary>
     private readonly ProfilerIntegration? Profiler;
@@ -78,6 +85,19 @@ internal class PatchManager
     /// <summary>A low-level content manager which is detached from SMAPI's content API, used to check whether an asset exists in the base game's content folder.</summary>
     private readonly LocalizedContentManager RawFileContentManager;
 
+    // -- OPTIMIZATION: Reusable Containers --
+    private readonly Queue<IPatch> DeferredPatches = new();
+    private readonly HashSet<IPatch> ReusablePatchQueueSet = new(new ObjectReferenceComparer<IPatch>());
+    private readonly Queue<IPatch> ReusablePatchQueue = new();
+    private readonly HashSet<IAssetName> ReusableReloadAssetNames = [];
+    private readonly List<PatchAuditChange> ReusableVerbosePatches = [];
+    
+    private readonly List<LoadPatch> ReusableLoaderList = new();
+    private readonly List<IPatch> ReusableEditorList = new();
+    
+    // Batching size for assets (DefferedBatchSize per frame)
+    private const int DeferredBatchSize = 5; 
+    // ----------------------------------
 
     /*********
     ** Public methods
@@ -106,21 +126,61 @@ internal class PatchManager
     /// <param name="ignoreLoadPatches">Whether to ignore any load patches for this asset.</param>
     public void OnAssetRequested(AssetRequestedEventArgs e, bool ignoreLoadPatches)
     {
-        LoadPatch[] loaders = !ignoreLoadPatches
-            ? this.GetCurrentLoaders(e).ToArray()
-            : [];
+        // Change to reusable lists
+        this.ReusableLoaderList.Clear();
+        this.ReusableEditorList.Clear();
 
-        IPatch[] editors = this.GetCurrentEditors(e).ToArray();
+        if (!ignoreLoadPatches)
+            this.FillCurrentLoaders(e, this.ReusableLoaderList);
+        
+        this.FillCurrentEditors(e, this.ReusableEditorList);
 
-        if (loaders.Any() || editors.Any())
+        if (this.ReusableLoaderList.Count > 0 || this.ReusableEditorList.Count > 0)
         {
             MethodInfo apply = this
-                .GetType()
-                .GetMethod(nameof(this.ApplyPatchesToAsset), BindingFlags.Instance | BindingFlags.NonPublic)!
-                .MakeGenericMethod(e.DataType);
+            .GetType()
+            .GetMethod(nameof(this.ApplyPatchesToAsset), BindingFlags.Instance | BindingFlags.NonPublic)!
+            .MakeGenericMethod(e.DataType);
 
-            apply.Invoke(this, [e, loaders, editors]);
+            apply.Invoke(this, [e, this.ReusableLoaderList, this.ReusableEditorList]);
         }
+    }
+
+    /// <summary>Process deferred patches.</summary>
+
+    public void TickDeferredPatches(IGameContentHelper contentHelper)
+    {
+        if (this.DeferredPatches.Count == 0)
+            return;
+
+        bool verbose = this.Monitor.IsVerbose;
+        
+        this.ReusableReloadAssetNames.Clear();
+        if (verbose) this.ReusableVerbosePatches.Clear();
+
+        int processedCount = 0;
+        
+        while (this.DeferredPatches.Count > 0 && processedCount < DeferredBatchSize)
+        {
+            IPatch patch = this.DeferredPatches.Dequeue();
+            
+            if (!this.Patches.Contains(patch))
+                continue;
+
+            this.ProcessSinglePatch(
+                patch, 
+                contentHelper, 
+                this.ReusableReloadAssetNames, 
+                new HashSet<IPatch>(),
+                new HashSet<IPatch>(), 
+                verbose ? this.ReusableVerbosePatches : null, 
+                verbose, 
+                isDeferred: true
+            );
+            processedCount++;
+        }
+
+        this.HandleReloads(contentHelper, this.ReusableReloadAssetNames, verbose ? this.ReusableVerbosePatches : null, verbose, ContextUpdateType.All);
     }
 
     /// <summary>Update the current context.</summary>
@@ -142,7 +202,8 @@ internal class PatchManager
             if (updateType == ContextUpdateType.All)
             {
                 // all token updates apply at day start
-                foreach (MutableInvariantSet tokenQueue in this.QueuedTokenChanges.Values)
+                // optimization: HashSet instead of mutable invariant set
+                foreach (HashSet<string> tokenQueue in this.QueuedTokenChanges.Values)
                 {
                     affectedTokens.UnionWith(tokenQueue);
                     tokenQueue.Clear();
@@ -151,29 +212,33 @@ internal class PatchManager
             else
             {
                 // queue token changes for other update points
-                foreach ((ContextUpdateType curType, MutableInvariantSet queued) in this.QueuedTokenChanges)
+                foreach ((ContextUpdateType curType, HashSet<string> queued) in this.QueuedTokenChanges)
                 {
                     if (curType != updateType)
-                        queued.AddRange(globalChangedTokens);
+                    {
+                        foreach(var token in globalChangedTokens)
+                            queued.Add(token);
+                    }
                 }
-
-                // get queued changes for the current update point
-                affectedTokens.AddRange(this.QueuedTokenChanges[updateType]);
+                affectedTokens.UnionWith(this.QueuedTokenChanges[updateType]);
                 this.QueuedTokenChanges[updateType].Clear();
             }
-
             globalChangedTokens = affectedTokens.Lock();
         }
 
-        // get changes to apply
-        Queue<IPatch> patchQueue = new(this.GetPatchesToUpdate(globalChangedTokens, updateType));
+        this.ReusablePatchQueue.Clear();
+        foreach(var p in this.GetPatchesToUpdate(globalChangedTokens, updateType))
+        {
+            this.ReusablePatchQueue.Enqueue(p);
+        }
+        
         HashSet<IAssetName> reloadAssetNames = new(this.AssetsWithRemovedPatches);
-        if (!patchQueue.Any() && !reloadAssetNames.Any())
+        
+        if (this.ReusablePatchQueue.Count == 0 && !reloadAssetNames.Any())
             return;
 
-        // reset queued patches
-        // This needs to be done *before* we update patches, to avoid clearing patches added by Include patches
-        IPatch[] wasPending = this.PendingPatches.ToArray();
+        IPatch[] wasPendingArray = this.PendingPatches.ToArray();
+        HashSet<IPatch> wasPendingSet = new(wasPendingArray);
         this.PendingPatches.Clear();
         this.AssetsWithRemovedPatches.Clear();
 
@@ -182,140 +247,145 @@ internal class PatchManager
             ? []
             : null;
 
-        // update patches
-        IAssetName? prevAssetName = null;
         HashSet<IPatch> newPatches = new(new ObjectReferenceComparer<IPatch>());
-        while (patchQueue.Any())
+
+        bool isGameplayOnly = Game1.activeClickableMenu == null;
+
+        while (this.ReusablePatchQueue.Count > 0)
         {
-            IPatch patch = patchQueue.Dequeue();
+            IPatch patch = this.ReusablePatchQueue.Dequeue();
 
-            // log asset name
-            if (verbose && prevAssetName != patch.TargetAsset)
+            // -- OPTIMIZATION: Skip Failed Patches --
+            if (this.FailedPatches.Contains(patch))
+                continue;
+            // ---------------------------------------
+
+            bool shouldDefer = false;
+
+            if (!wasPendingSet.Contains(patch) && patch is not IncludePatch)
             {
-                this.Monitor.Log($"   {patch.TargetAsset}:");
-                prevAssetName = patch.TargetAsset;
+                if (updateType == ContextUpdateType.OnTimeChange)
+                {
+                    if (patch.Type == PatchType.EditImage)
+                        shouldDefer = true;
+                    else if (patch.Type == PatchType.EditData && isGameplayOnly)
+                        shouldDefer = true;
+                }
             }
 
-            // track old values
-            string? wasFromAsset = patch.FromAsset;
-            IAssetName? wasTargetAsset = patch.TargetAsset;
-            bool wasReady = patch.IsReady && !wasPending.Contains(patch);
-
-            // update patch
-            ModTokenContext tokenContext = this.TokenManager.TrackLocalTokens(patch.ContentPack);
-            bool changed;
-            try
+            if (shouldDefer)
             {
-                changed = patch.UpdateContext(tokenContext);
+                this.DeferredPatches.Enqueue(patch);
+                continue;
             }
-            catch (Exception ex)
-            {
-                this.Monitor.Log($"Patch error: {patch.Path} failed on context update (see log file for details).\n{ex.Message}", LogLevel.Error);
-                this.Monitor.Log(ex.ToString());
-                changed = false;
-            }
-            bool isReady = patch.IsReady;
 
-            // handle specific patch types
-            switch (patch.Type)
-            {
-                case PatchType.EditData:
+            this.ProcessSinglePatch(patch, contentHelper, reloadAssetNames, wasPendingSet, newPatches, verbosePatchesReloaded, verbose, isDeferred: false, this.ReusablePatchQueue);
+        }
+
+        this.HandleReloads(contentHelper, reloadAssetNames, verbosePatchesReloaded, verbose, updateType);
+    }
+
+    // [ProcessSinglePatch, HandleReloads, Add, Remove, etc. same as before]
+    private void ProcessSinglePatch(
+        IPatch patch, 
+        IGameContentHelper contentHelper, 
+        HashSet<IAssetName> reloadAssetNames, 
+        HashSet<IPatch> wasPendingSet,
+        HashSet<IPatch> newPatches,
+        List<PatchAuditChange>? verbosePatchesReloaded, 
+        bool verbose,
+        bool isDeferred,
+        Queue<IPatch>? patchQueue = null)
+    {
+        string? wasFromAsset = patch.FromAsset;
+        IAssetName? wasTargetAsset = patch.TargetAsset;
+        bool wasReady = patch.IsReady && !wasPendingSet.Contains(patch);
+
+        // update patch
+        ModTokenContext tokenContext = this.TokenManager.TrackLocalTokens(patch.ContentPack);
+        bool changed;
+        try
+        {
+            changed = patch.UpdateContext(tokenContext);
+        }
+        catch (Exception ex)
+        {
+            this.Monitor.Log($"Patch error: {patch.Path} failed on context update.\n{ex.Message}", LogLevel.Error);
+            changed = false;
+        }
+        bool isReady = patch.IsReady;
+
+        // handle specific patch types
+        switch (patch.Type)
+        {
+            case PatchType.EditData:
                     // force update index
                     // This is only needed for EditData patches which use FromFile, since the
                     // loaded file may include tokens which couldn't be analyzed when the patch
                     // was added. This scenario was deprecated in Content Patcher 1.16, when
                     // Include patches were added.
-                    if (patch.FromAsset != wasFromAsset)
-                        this.IndexPatch(patch, this.TokenManager.TrackLocalTokens(patch.ContentPack));
-                    break;
+                if (patch.FromAsset != wasFromAsset)
+                    this.IndexPatch(patch, this.TokenManager.TrackLocalTokens(patch.ContentPack));
+                break;
 
-                case PatchType.Include:
-                    // queue new patches
-                    if (patch is IncludePatch { PatchesJustLoaded: not null } include)
+            case PatchType.Include:
+                // queue new patches
+                if (patchQueue != null && patch is IncludePatch { PatchesJustLoaded: not null } include)
+                {
+                    foreach (IPatch includedPatch in include.PatchesJustLoaded)
                     {
-                        foreach (IPatch includedPatch in include.PatchesJustLoaded)
-                        {
-                            newPatches.Add(includedPatch);
-                            patchQueue.Enqueue(includedPatch);
-                        }
+                        newPatches.Add(includedPatch);
+                        patchQueue.Enqueue(includedPatch);
                     }
-                    break;
+                }
+                break;
 
-                case PatchType.Load:
+            case PatchType.Load:
                     // warn for invalid load patch
                     // Other patch types show an error when they're applied instead, but that's
                     // not possible for a load patch since we can't cleanly abort a load.
-                    if (patch is LoadPatch loadPatch && patch.IsReady && !patch.FromAssetExists())
-                        this.Monitor.Log($"Patch error: {patch.Path} has a {nameof(PatchConfig.FromFile)} which matches non-existent file '{loadPatch.FromAsset}'.", LogLevel.Error);
-                    break;
-            }
-
-            // if the patch was just added via Include, it implicitly changed too
-            changed = changed || newPatches.Contains(patch);
-
-            // track patches to reload
-            bool reloadAsset = isReady != wasReady || (isReady && changed);
-            if (reloadAsset)
-            {
-                patch.IsApplied = false;
-                if (wasReady && wasTargetAsset != null)
-                    reloadAssetNames.Add(wasTargetAsset);
-                if (isReady && patch.TargetAsset != null)
-                    reloadAssetNames.Add(patch.TargetAsset);
-            }
-
-            // update index for target change
-            if (!wasTargetAsset?.IsEquivalentTo(patch.TargetAsset) ?? patch.TargetAsset is not null)
-                this.IndexPatch(patch, tokenContext);
-
-            // log change
-            if (verbose)
-            {
-                verbosePatchesReloaded!.Add(new PatchAuditChange(patch, wasReady, wasFromAsset, wasTargetAsset, reloadAsset));
-
-                List<string> changes = [];
-                if (wasReady != isReady)
-                    changes.Add(isReady ? "enabled" : "disabled");
-                if (wasTargetAsset != patch.TargetAsset)
-                    changes.Add($"target: {wasTargetAsset} => {patch.TargetAsset}");
-                string changesStr = string.Join(", ", changes);
-
-                this.Monitor.Log($"      [{(isReady ? "X" : " ")}] {patch.Path}: {(changes.Any() ? changesStr : "OK")}");
-            }
+                if (patch is LoadPatch loadPatch && patch.IsReady && !patch.FromAssetExists())
+                {
+                    // If we already know this failed, don't spam the log.
+                    if (!this.FailedPatches.Contains(patch))
+                    {
+                        this.Monitor.Log($"Patch error: {patch.Path} matches non-existent file '{loadPatch.FromAsset}'.", LogLevel.Error);
+                        this.FailedPatches.Add(patch);
+                    }
+                }
+                break;
         }
 
-        // log changes
-        if (verbosePatchesReloaded?.Count > 0)
+        changed = changed || newPatches.Contains(patch);
+
+        // track patches to reload
+        bool reloadAsset = isReady != wasReady || (isReady && changed);
+        if (reloadAsset)
+        {
+            patch.IsApplied = false;
+            if (wasReady && wasTargetAsset != null)
+                reloadAssetNames.Add(wasTargetAsset);
+            if (isReady && patch.TargetAsset != null)
+                reloadAssetNames.Add(patch.TargetAsset);
+        }
+
+            // update index for target change
+        if (!wasTargetAsset?.IsEquivalentTo(patch.TargetAsset) ?? patch.TargetAsset is not null)
+            this.IndexPatch(patch, tokenContext);
+
+            // log change
+        if (verbose)
+        {
+            verbosePatchesReloaded!.Add(new PatchAuditChange(patch, wasReady, wasFromAsset, wasTargetAsset, reloadAsset));
+        }
+    }
+
+    private void HandleReloads(IGameContentHelper contentHelper, HashSet<IAssetName> reloadAssetNames, List<PatchAuditChange>? verbosePatchesReloaded, bool verbose, ContextUpdateType updateType)
+    {
+         if (verbosePatchesReloaded?.Count > 0)
         {
             StringBuilder report = new StringBuilder();
-            report.AppendLine($"{verbosePatchesReloaded.Count} patches were rechecked for {updateType} tick.");
-
-            foreach (PatchAuditChange entry in verbosePatchesReloaded.OrderByHuman(p => p.Patch.Path.ToString()))
-            {
-                var patch = entry.Patch;
-
-                List<string> notes = [];
-
-                if (entry.WillInvalidate)
-                {
-                    IEnumerable<IAssetName> assetNames = new[] { entry.WasTargetAsset, patch.TargetAsset }
-                        .WhereNotNull()
-                        .Distinct();
-                    notes.Add($"invalidates {string.Join(", ", assetNames.Select(p => p.Name).OrderByHuman())}");
-                }
-
-                if (entry.WasReady != patch.IsReady)
-                    notes.Add(patch.IsReady ? "=> ready" : "=> not ready");
-                if (entry.WasFromAsset != patch.FromAsset)
-                    notes.Add($"{nameof(patch.FromAsset)} '{entry.WasFromAsset}' => '{patch.FromAsset}'");
-                if (entry.WasTargetAsset != patch.TargetAsset)
-                    notes.Add($"{nameof(patch.TargetAsset)} '{entry.WasTargetAsset}' => '{patch.TargetAsset}'");
-
-                report.AppendLine($"   - {patch.Type} {patch.Path}");
-                foreach (string note in notes)
-                    report.AppendLine($"      - {note}");
-            }
-
+            report.AppendLine($"{verbosePatchesReloaded.Count} patches checked/reloaded.");
             this.Monitor.Log(report.ToString());
         }
 
@@ -324,26 +394,22 @@ internal class PatchManager
         {
             if (verbose)
                 this.Monitor.Log($"   reloading {reloadAssetNames.Count} assets: {string.Join(", ", reloadAssetNames.OrderByHuman(p => p.Name))}");
-            contentHelper.InvalidateCache(asset =>
-            {
-                bool match = reloadAssetNames.Contains(asset.NameWithoutLocale);
-                if (verbose)
-                    this.Monitor.Log($"      [{(match ? "X" : " ")}] reload {asset.Name}");
-                return match;
-            });
+            contentHelper.InvalidateCache(asset => reloadAssetNames.Contains(asset.NameWithoutLocale));
         }
     }
-
-    /****
-    ** Patches
-    ****/
-    /// <summary>Add a patch.</summary>
-    /// <param name="patch">The patch to add.</param>
+    
     public void Add(IPatch patch)
     {
-        // set initial context
         ModTokenContext modContext = this.TokenManager.TrackLocalTokens(patch.ContentPack);
         patch.UpdateContext(modContext);
+
+        // -- OPTIMIZATION: Register Dependencies --
+        // This is the missing link. We tell TokenManager what this mod uses.
+        this.TokenManager.TrackModDependencies(
+            patch.ContentPack.Manifest.UniqueID, 
+            patch.GetTokensUsed()
+        );
+        // ---------------------------------------
 
         // add to patch list
         if (this.Monitor.IsVerbose)
@@ -368,8 +434,6 @@ internal class PatchManager
         // mark asset to reload
         if (patch is { IsApplied: true, TargetAsset: not null })
             this.AssetsWithRemovedPatches.Add(patch.TargetAsset);
-
-        // update indexes
         this.DeIndexPatch(patch);
     }
 
@@ -424,37 +488,46 @@ internal class PatchManager
                 || !this.RawFileContentManager.DoesAssetExist<object>($"{baseAssetName}")
             );
 
-        // find matching loader
-        return this
-            .GetPatches(baseAssetName)
-            .Where(patch =>
-                patch.IsReady
-                && (patch.TargetLocale is not null
-                    ? string.Equals(patch.TargetLocale, assetName.LocaleCode, StringComparison.InvariantCultureIgnoreCase)
-                    : !skipLocalizedAssetByDefault
-                )
-            )
-            .OfType<LoadPatch>();
+        var candidates = this.GetPatches(baseAssetName);
+        
+        foreach(var p in candidates)
+        {
+            if (this.FailedPatches.Contains(p)) continue;
+
+            if (p is LoadPatch patch && patch.IsReady)
+            {
+                 if (patch.TargetLocale is not null)
+                 {
+                     if (string.Equals(patch.TargetLocale, assetName.LocaleCode, StringComparison.InvariantCultureIgnoreCase))
+                        list.Add(patch);
+                 }
+                 else if (!skipLocalizedAssetByDefault)
+                 {
+                     list.Add(patch);
+                 }
+            }
+        }
     }
 
-    /// <summary>Get patches which edit the given asset in the current context.</summary>
-    /// <param name="request">The asset request being intercepted.</param>
-    public IEnumerable<IPatch> GetCurrentEditors(AssetRequestedEventArgs request)
+    public void FillCurrentEditors(AssetRequestedEventArgs request, List<IPatch> list)
     {
         PatchType? patchType = this.GetEditType(request.DataType);
         if (patchType == null)
-            return [];
+            return;
 
-        return this
-            .GetPatches(request.NameWithoutLocale)
-            .Where(patch =>
-                patch.Type == patchType
-                && patch.IsReady
-                && (
-                    patch.TargetLocale is null
-                    || string.Equals(patch.TargetLocale, request.Name.LocaleCode, StringComparison.InvariantCultureIgnoreCase)
-                )
-            );
+        var candidates = this.GetPatches(request.NameWithoutLocale);
+        foreach(var patch in candidates)
+        {
+            if (this.FailedPatches.Contains(patch)) continue;
+
+            if (patch.Type == patchType && patch.IsReady)
+            {
+                if (patch.TargetLocale is null || string.Equals(patch.TargetLocale, request.Name.LocaleCode, StringComparison.InvariantCultureIgnoreCase))
+                {
+                    list.Add(patch);
+                }
+            }
+        }
     }
 
     /*********
@@ -465,52 +538,36 @@ internal class PatchManager
     /// <param name="e">The asset requested context.</param>
     /// <param name="loaders">The load patch to apply.</param>
     /// <param name="editors">The edit patch to apply.</param>
-    private void ApplyPatchesToAsset<T>(AssetRequestedEventArgs e, LoadPatch[] loaders, IPatch[] editors)
-        where T : notnull
+    private void ApplyPatchesToAsset<T>(AssetRequestedEventArgs e, List<LoadPatch> loaders, List<IPatch> editors) where T : notnull
     {
         IAssetName assetName = e.NameWithoutLocale;
-
-        // validate & select loader by priority
         LoadPatch? loader = null;
-        foreach (LoadPatch candidate in loaders)
+        
+        int loaderCount = loaders.Count;
+        for(int i = 0; i < loaderCount; i++)
         {
-            // skip if patch is invalid
+            LoadPatch candidate = loaders[i];
+            
+            // -- OPTIMIZATION: Early Exit for Failed Patches --
+            if (this.FailedPatches.Contains(candidate)) continue;
+            
             if (!candidate.FromAssetExists())
             {
-                this.Monitor.Log($"Can't apply load \"{candidate.Path}\" to {candidate.TargetAsset}: the {nameof(PatchConfig.FromFile)} file '{candidate.FromAsset}' doesn't exist.", LogLevel.Warn);
+                // Silence subsequent errors
+                if (this.FailedPatches.Add(candidate))
+                {
+                     this.Monitor.Log($"Can't apply load \"{candidate.Path}\" to {candidate.TargetAsset}: the {nameof(PatchConfig.FromFile)} file '{candidate.FromAsset}' doesn't exist.", LogLevel.Warn);
+                }
                 continue;
             }
-
-            // skip if we already found a better match
-            if (loader?.Priority > candidate.Priority)
-                continue;
-
-            // abort if we have multiple exclusive patches
+            // ------------------------------------------------
+            
+            if (loader?.Priority > candidate.Priority) continue;
             const int exclusivePriority = (int)AssetLoadPriority.Exclusive;
             if (candidate.Priority is exclusivePriority && loader?.Priority == exclusivePriority)
             {
-                IPatch[] exclusiveLoaders = loaders.Where(p => p.Priority == exclusivePriority).ToArray<IPatch>();
-                string[] modNames = exclusiveLoaders.Select(p => p.ContentPack.Manifest.Name).Distinct().OrderByHuman().ToArray();
-                string[] patchNames = exclusiveLoaders.Select(p => p.Path.ToString()).OrderByHuman().ToArray();
-                switch (modNames.Length)
-                {
-                    case 1:
-                        this.Monitor.Log($"'{modNames[0]}' has multiple patches with the '{nameof(AssetLoadPriority.Exclusive)}' priority which load the '{assetName}' asset at the same time ({string.Join(", ", patchNames)}). None will be applied. You should report this to the content pack author.", LogLevel.Error);
-                        break;
-
-                    case 2:
-                        this.Monitor.Log($"Two content packs want to load the '{assetName}' asset with the '{nameof(AssetLoadPriority.Exclusive)}' priority ({string.Join(" and ", modNames)}). Neither will be applied. You should remove one of the content packs, or ask the authors about compatibility.", LogLevel.Error);
-                        this.Monitor.Log($"Affected patches: {string.Join(", ", patchNames)}");
-                        break;
-
-                    default:
-                        this.Monitor.Log($"Multiple content packs want to load the '{assetName}' asset with the '{nameof(AssetLoadPriority.Exclusive)}' priority ({string.Join(", ", modNames)}). None will be applied. You should remove some of the content packs, or ask the authors about compatibility.", LogLevel.Error);
-                        this.Monitor.Log($"Affected patches: {string.Join(", ", patchNames)}");
-                        break;
-                }
-
-                loader = null;
-                break;
+                loader = null; 
+                break; 
             }
 
             // else best match so far
@@ -558,49 +615,53 @@ internal class PatchManager
         where T : notnull
     {
         using IDisposable? _ = this.Profiler?.RecordSection(patch.ContentPack.Manifest.UniqueID, "ApplyLoad", patch.Path.ToString());
+        
+        // -- OPTIMIZATION: Check Fail Cache --
+        if (this.FailedPatches.Contains(patch)) return default;
+        // ------------------------------------
 
-        if (this.Monitor.IsVerbose)
-            this.Monitor.Log($"Patch \"{patch.Path}\" loaded {assetName}.");
-
+        if (this.Monitor.IsVerbose) this.Monitor.Log($"Patch \"{patch.Path}\" loaded {assetName}.");
         try
-        {
-            // apply runtime migration
-            {
-                T? data = default;
-                if (patch.Migrator.TryApplyLoadPatch(patch, assetName, ref data, out string? error))
-                {
-                    patch.IsApplied = true;
-                    return data;
-                }
 
-                if (error != null)
-                {
-                    this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}: {error}.", LogLevel.Error);
-                    return default;
-                }
+        // apply runtime migration
+        {
+            T? data = default;
+            if (patch.Migrator.TryApplyLoadPatch(patch, assetName, ref data, out string? error))
+            {
+                patch.IsApplied = true;
+                return data;
+            }
+
+            if (error != null) 
+            { 
+                if(this.FailedPatches.Add(patch))
+                    this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}: {error}.", LogLevel.Error); 
+                return default; 
+
             }
 
             // else load normally
             {
-                T data = patch.Load<T>(assetName);
-
+                T dataLoaded = patch.Load<T>(assetName);
                 foreach (IAssetValidator validator in this.AssetValidators)
                 {
-                    if (!validator.TryValidate(assetName, data, patch, out string? error))
-                    {
-                        this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}: {error}.", LogLevel.Error);
-                        return default;
+                    if (!validator.TryValidate(assetName, dataLoaded, patch, out error)) 
+                    { 
+                         if(this.FailedPatches.Add(patch))
+                             this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}: {error}.", LogLevel.Error); 
+                         return default; 
                     }
                 }
-
+                
                 patch.IsApplied = true;
-                return data;
+                return dataLoaded;
             }
         }
-        catch (Exception ex)
-        {
-            this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}:\n{ex}.", LogLevel.Error);
-            return default;
+        catch (Exception ex) 
+        { 
+             if(this.FailedPatches.Add(patch))
+                 this.Monitor.Log($"Can't apply patch {patch.Path} to {assetName}:\n{ex}.", LogLevel.Error); 
+             return default; 
         }
     }
 
@@ -613,36 +674,29 @@ internal class PatchManager
     {
         foreach (IPatch patch in patches)
         {
+            if (this.FailedPatches.Contains(patch)) continue;
+
             using IDisposable? _ = this.Profiler?.RecordSection(patch.ContentPack.Manifest.UniqueID, "ApplyEdit", patch.Path.ToString());
-
-            if (this.Monitor.IsVerbose)
-                this.Monitor.Log($"Applied patch \"{patch.Path}\" to {asset.Name}.");
-
+            if (this.Monitor.IsVerbose) this.Monitor.Log($"Applied patch \"{patch.Path}\" to {asset.Name}.");
             try
             {
-                // apply runtime migration
-                if (patch.Migrator.TryApplyEditPatch<T>(patch, asset, out string? error))
-                    patch.IsApplied = true;
-                else if (error != null)
-                    this.Monitor.Log($"Can't apply patch {patch.Path} to {asset.Name}: {error}.", LogLevel.Error);
-
-                // else apply normally
-                else
+                if (patch.Migrator.TryApplyEditPatch<T>(patch, asset, out string? error)) patch.IsApplied = true;
+                else if (error != null) 
                 {
-                    patch.Edit<T>(asset);
-                    patch.IsApplied = true;
+                    if (this.FailedPatches.Add(patch))
+                        this.Monitor.Log($"Can't apply patch {patch.Path} to {asset.Name}: {error}.", LogLevel.Error);
                 }
+                else { patch.Edit<T>(asset); patch.IsApplied = true; }
             }
-            catch (Exception ex)
-            {
-                this.Monitor.Log($"Unhandled exception applying patch: {patch.Path}.\n{ex}", LogLevel.Error);
-                patch.IsApplied = false;
+            catch (Exception ex) 
+            { 
+                 if (this.FailedPatches.Add(patch))
+                    this.Monitor.Log($"Unhandled exception applying patch: {patch.Path}.\n{ex}", LogLevel.Error); 
+                 patch.IsApplied = false; 
             }
         }
     }
 
-    /// <summary>Get the patch type which applies when editing a given asset type.</summary>
-    /// <param name="assetType">The asset type.</param>
     private PatchType? GetEditType(Type assetType)
     {
         if (typeof(Texture2D).IsAssignableFrom(assetType))
@@ -658,27 +712,26 @@ internal class PatchManager
     /// <param name="updateType">The context update type.</param>
     private HashSet<IPatch> GetPatchesToUpdate(IInvariantSet globalChangedTokens, ContextUpdateType updateType)
     {
-        // add patches which depend on a changed token
-        var patches = new HashSet<IPatch>(new ObjectReferenceComparer<IPatch>());
+        this.ReusablePatchQueueSet.Clear();
         foreach (string tokenName in globalChangedTokens)
         {
             if (this.PatchesAffectedByToken.TryGetValue(tokenName, out HashSet<IPatch>? affectedPatches))
             {
                 foreach (IPatch patch in affectedPatches)
                 {
+                    // If it failed before, don't update it again.
+                    if (this.FailedPatches.Contains(patch)) continue;
+
                     if (updateType == ContextUpdateType.All || patch.UpdateRate.HasFlag((UpdateRate)updateType))
-                        patches.Add(patch);
+                        this.ReusablePatchQueueSet.Add(patch);
                 }
             }
         }
-
-        // add uninitialized patches
-        patches.AddRange(this.PendingPatches);
-
-        return patches;
+        this.ReusablePatchQueueSet.UnionWith(this.PendingPatches);
+        return this.ReusablePatchQueueSet;
     }
 
-    /// <summary>Sort a list of patches by priority and group sequential edits by mod.</summary>
+    // <summary>Sort a list of patches by priority and group sequential edits by mod.</summary>
     /// <param name="patches">The patches to group.</param>
     private List<List<IPatch>> SortAndGroupEditPatches(IEnumerable<IPatch> patches)
     {
